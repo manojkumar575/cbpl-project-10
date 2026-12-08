@@ -1,8 +1,8 @@
 """
-Dynamixel AX-18A arm (Protocol 1.0, U2D2 on a COM port) - end-effector control with a BLUETOOTH GAMEPAD
-paired to the laptop (Windows).  Inverse kinematics + smooth motion, based on arm_ik_control.py v2.1.
+Dynamixel AX-18A arm (Protocol 1.0, U2D2 on a COM port) - end-effector control with the KEYBOARD and/or a
+BLUETOOTH GAMEPAD paired to the laptop (Windows).  Both work at the same time.  Inverse kinematics + smooth motion.
 
-Install:  py -m pip install dynamixel-sdk pygame
+Install:  py -m pip install dynamixel-sdk pygame-ce        (pygame is optional: without it only the keyboard works)
 
 Arm layout
   ID1 = base yaw, ID2 = shoulder pitch (H0 above the yaw plane), ID3 = elbow (L1 from ID2),
@@ -14,19 +14,23 @@ GAMEPAD
   left  stick  Y          = end-effector Z       (stick up = up)        left stick X is NOT used
   D-pad left / right      = end-effector servo (ID5) - / +
   D-pad up / down         = end-effector orientation (tool tilt, continuous while held)
-  button 98               = EMERGENCY STOP: torque OFF (arm goes limp). Moving a stick / the D-pad re-locks it.
-  button 99               = go Home       button 100 = slower        button 101 = faster
-  Stick buttons and every other button are ignored.
-  (Button numbers are 1-based, as printed by  --pad-debug .)
+  EMERGENCY STOP / HOME / SLOWER / FASTER = buttons set by BTN_ESTOP / BTN_HOME / BTN_SLOWER / BTN_FASTER
+  Sticks that do not rest at exactly 0 are handled: the stick centre is measured automatically when the pad
+  connects (keep your hands OFF the sticks for a second) and a dead zone with hysteresis ignores small
+  deflections.  Press Z to measure the centre again.
 
-KEYBOARD (console window focused):
-  C calibrate (once)   V view positions   X free the arm   F / U / B tool facing forward / up / down
-  + / - speed          SPACE = emergency stop (same as button 98)      Q quit (torque OFF - support the arm!)
+KEYBOARD (HOLD the keys, the arm moves while a key is down; keep THIS window focused):
+  W / S  X forward / back      A / D  Y left / right      UP / DOWN  Z up / down
+  [ / ]  fine tilt of the tool   , / .  turn the ID5 servo     F / U / B  tool faces forward / up / down
+  + / -  faster / slower         H  home       C  calibrate (once)      V  view positions
+  Z  re-measure the stick centre   X  free the arm (torque OFF)   SPACE  EMERGENCY STOP   Q  quit (torque OFF)
+NOTE: the movement keys are read globally, so typing in another window also moves the arm.
 
-  py arm_ik_gamepad.py              live (falls back to dry run if the COM port is missing)
-  py arm_ik_gamepad.py --dry        dry run, moves nothing
-  py arm_ik_gamepad.py --pad-debug  show axes / hat / button numbers of the pad, no arm needed
-  py arm_ik_gamepad.py --test       math + mapping test, no hardware
+  py arm_ik_keyboard_gamepad.py               keyboard + gamepad (falls back to dry run if no COM port)
+  py arm_ik_keyboard_gamepad.py --dry         dry run, moves nothing
+  py arm_ik_keyboard_gamepad.py --no-pad      keyboard only
+  py arm_ik_keyboard_gamepad.py --pad-debug   show raw + processed stick values / hat / buttons, no arm needed
+  py arm_ik_keyboard_gamepad.py --test        math + mapping + dead-zone test, no hardware
 """
 import json
 import math
@@ -85,18 +89,23 @@ MOVE_DPS = 45.0
 
 # --- gamepad ---------------------------------------------------------------
 PAD_NAME_MATCH = ""            # use the first pad whose name contains this text ("" = any pad)
-BTN_ESTOP = 3                 # emergency stop = torque free   (1-based button numbers)
-BTN_HOME = 4                  # extra function 1
-BTN_SLOWER = 5               # extra function 2
-BTN_FASTER = 6               # extra function 3
-# SDL axis INDEXES (0-based, in the order the pad reports them: X, Y, Z, Rx, Ry, Rz ...).
-# Many pads: left stick = 0,1 and right stick = 2,3 (Z,Rz).  Others use 3,4 for the right stick.
-# If the right stick does nothing / moves the wrong thing, run  --pad-debug  and change these.
+BTN_ESTOP = 3                  # emergency stop = torque free   (1-based button numbers, see --pad-debug)
+BTN_HOME = 4                   # go home
+BTN_SLOWER = 5                 # slower
+BTN_FASTER = 6                 # faster
+# SDL axis INDEXES (0-based). For the ESP32 pad seen so far: left stick = a0,a1, right stick = a2 (X), a5 (Y);
+# a3, a4, a6, a7 rest at -1 (triggers / sliders) and must NOT be used. Check with --pad-debug.
 AXIS_LY = 1                    # left stick vertical    -> Z
 AXIS_RX = 2                    # right stick horizontal -> Y
-AXIS_RY = 3                    # right stick vertical   -> X
+AXIS_RY = 5                    # right stick vertical   -> X
 INVERT_LY = INVERT_RX = INVERT_RY = False
-STICK_DEADZONE = 0.12
+# Dead zone for sticks that never rest at exactly 0 (all values are fractions of full stick travel, 0..1):
+STICK_ENGAGE = 0.25            # the stick must go beyond this (after centre correction) before the arm moves
+STICK_RELEASE = 0.18           # once moving, it only stops when the stick falls below this (hysteresis)
+STICK_FILTER = 0.35            # smoothing of the raw stick values (1 = none, smaller = smoother, ~0.2..0.5)
+AUTO_ZERO_ON_CONNECT = True    # measure the real stick centre when the pad connects (sticks must be untouched)
+ZERO_TIME = 0.8                # s, how long the centre is measured
+ZERO_MAX_SPREAD = 0.12         # if the sticks move more than this while measuring, the measurement is rejected
 DPAD_UP_TILT_DIR = -1          # D-pad UP changes tilt by this sign (-1 = tool turns toward UPWARD); flip if reversed
 DPAD_RIGHT_TOOL_DIR = +1       # D-pad RIGHT moves the ID5 servo in this direction; flip if reversed
 
@@ -325,16 +334,36 @@ class Jogger:
 
 
 # ------------------------------- gamepad -----------------------------------
-def stick(v, invert=False):
-    """-1..1 -> -1..1 with a dead zone (rescaled so the output still reaches +-1)."""
-    v = max(-1.0, min(1.0, v))
-    if invert:
-        v = -v
-    a = abs(v)
-    if a < STICK_DEADZONE:
-        return 0.0
-    s = (a - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)
-    return -s if v < 0 else s
+PAD_ON = False                 # set in main(): pad enabled and pygame available
+
+
+class Axis:
+    """One stick axis: smoothing -> centre correction -> dead zone with hysteresis."""
+
+    def __init__(self):
+        self.center = 0.0
+        self.f = None
+        self.on = False
+
+    def reset(self):
+        self.f = None
+        self.on = False
+
+    def value(self, raw, invert=False):
+        self.f = raw if self.f is None else self.f + STICK_FILTER * (raw - self.f)
+        d = self.f - self.center
+        span = (1.0 - self.center) if d >= 0 else (1.0 + self.center)   # each side scaled to reach +-1
+        v = d / span if span > 0.2 else 0.0
+        v = max(-1.0, min(1.0, v))
+        if invert:
+            v = -v
+        a = abs(v)
+        if a < (STICK_RELEASE if self.on else STICK_ENGAGE):
+            self.on = False
+            return 0.0
+        self.on = True
+        out = (a - STICK_RELEASE) / (1.0 - STICK_RELEASE)
+        return out if v > 0 else -out
 
 
 class Pad:
@@ -344,9 +373,39 @@ class Pad:
         self.js = None
         self.connected = self.was_connected = False
         self.cur, self.prev = set(), set()
-        self.ly = self.rx = self.ry = 0.0
+        self.ly = self.rx = self.ry = 0.0              # processed sticks, -1..1
         self.hat = (0, 0)
         self.raw_axes, self.nbuttons = [], 0
+        self.a_ly, self.a_rx, self.a_ry = Axis(), Axis(), Axis()
+        self.zeroing = False
+        self.zero_t0 = 0.0
+        self.zero_buf = {}
+
+    # -- stick centre measurement ---------------------------------------
+    def request_zero(self):
+        if self.js is None:
+            return
+        self.zeroing = True
+        self.zero_t0 = time.time()
+        self.zero_buf = {"ly": [], "rx": [], "ry": []}
+        print("\n[PAD] measuring the stick centre - keep your hands OFF the sticks ...")
+
+    def _finish_zero(self):
+        self.zeroing = False
+        ok = True
+        for buf in self.zero_buf.values():
+            if len(buf) < 5 or max(buf) - min(buf) > ZERO_MAX_SPREAD or abs(sum(buf) / len(buf)) > 0.6:
+                ok = False
+        if ok:
+            for key, axis in (("ly", self.a_ly), ("rx", self.a_rx), ("ry", self.a_ry)):
+                axis.center = sum(self.zero_buf[key]) / len(self.zero_buf[key])
+            print(f"[PAD] stick centres: left-Y {self.a_ly.center:+.2f}  right-X {self.a_rx.center:+.2f}  "
+                  f"right-Y {self.a_ry.center:+.2f}")
+        else:
+            print("[PAD] the sticks were not still (or an axis number is wrong) - centre NOT updated. "
+                  "Release the sticks and press Z.")
+        for axis in (self.a_ly, self.a_rx, self.a_ry):
+            axis.reset()
 
     # -- connection -----------------------------------------------------
     def _open(self, index):
@@ -361,9 +420,12 @@ class Pad:
                   f"{js.get_numhats()} hat(s))")
             top = max(BTN_ESTOP, BTN_HOME, BTN_SLOWER, BTN_FASTER)
             if self.nbuttons < top:
-                print(f"[PAD][WARN] the pad only exposes {self.nbuttons} buttons - buttons up to {top} are needed. "
-                      f"Run --pad-debug; Windows/SDL may be hiding the high buttons.")
+                print(f"[PAD][WARN] the pad only exposes {self.nbuttons} buttons - buttons up to {top} are needed.")
             self.cur, self.prev = set(), set()
+            for axis in (self.a_ly, self.a_rx, self.a_ry):
+                axis.reset()
+            if AUTO_ZERO_ON_CONNECT:
+                self.request_zero()
         except pygame.error as e:
             print(f"[PAD] could not open the pad: {e}")
             self.js = None
@@ -372,6 +434,7 @@ class Pad:
         if self.js is not None:
             print("\n[PAD] disconnected")
         self.js = None
+        self.zeroing = False
         self.cur, self.prev = set(), set()
         self.ly = self.rx = self.ry = 0.0
         self.hat = (0, 0)
@@ -401,10 +464,18 @@ class Pad:
             js = self.js
             n_ax = js.get_numaxes()
             self.raw_axes = [js.get_axis(i) for i in range(n_ax)]
-            ax = lambda i: self.raw_axes[i] if 0 <= i < n_ax else 0.0
-            self.ly = stick(ax(AXIS_LY), INVERT_LY)
-            self.rx = stick(ax(AXIS_RX), INVERT_RX)
-            self.ry = stick(ax(AXIS_RY), INVERT_RY)
+            raw = lambda i: self.raw_axes[i] if 0 <= i < n_ax else 0.0
+            if self.zeroing:
+                self.zero_buf["ly"].append(raw(AXIS_LY))
+                self.zero_buf["rx"].append(raw(AXIS_RX))
+                self.zero_buf["ry"].append(raw(AXIS_RY))
+                self.ly = self.rx = self.ry = 0.0
+                if time.time() - self.zero_t0 >= ZERO_TIME:
+                    self._finish_zero()
+            else:
+                self.ly = self.a_ly.value(raw(AXIS_LY), INVERT_LY)
+                self.rx = self.a_rx.value(raw(AXIS_RX), INVERT_RX)
+                self.ry = self.a_ry.value(raw(AXIS_RY), INVERT_RY)
             self.hat = js.get_hat(0) if js.get_numhats() > 0 else (0, 0)
             self.cur = {i + 1 for i in range(js.get_numbuttons()) if js.get_button(i)}
         except pygame.error:
@@ -419,26 +490,28 @@ class Pad:
     def rising(self, n):
         return n in self.cur and n not in self.prev
 
-    def idle(self):
-        """True when nothing that moves the arm is deflected / held (left stick X is ignored on purpose)."""
-        return self.ly == 0 and self.rx == 0 and self.ry == 0 and self.hat == (0, 0)
-
 
 PAD = Pad()
 
 
 def desired_velocity(pad):
-    """right stick Y -> X, right stick X -> Y, left stick Y -> Z, D-pad up/down -> tilt."""
-    d = [-pad.ry, -pad.rx, -pad.ly]                # stick up = forward / up, stick right = -Y (to the right)
+    """Keyboard + gamepad added together.  X: W/S or right stick Y.  Y: A/D or right stick X.
+    Z: UP/DOWN or left stick Y.  Tilt: [ / ] or D-pad up/down."""
+    d = [held("w") - held("s") - pad.ry,
+         held("a") - held("d") - pad.rx,
+         held("up") - held("down") - pad.ly]
     mag = math.sqrt(sum(c * c for c in d))
-    scale = 1.0 / mag if mag > 1.0 else 1.0        # diagonal stick travel never exceeds the set speed
+    scale = 1.0 / mag if mag > 1.0 else 1.0        # diagonal travel never exceeds the set speed
     v = [c * scale * jog_speed for c in d]
-    v.append(pad.hat[1] * DPAD_UP_TILT_DIR * TILT_RATE)
+    tilt = (held("]") - held("[")) + pad.hat[1] * DPAD_UP_TILT_DIR
+    v.append(max(-1.0, min(1.0, tilt)) * TILT_RATE)
     return v
 
 
 def tool_direction(pad):
-    return pad.hat[0] * DPAD_RIGHT_TOOL_DIR
+    """, / . or D-pad left / right."""
+    t = (held(".") - held(",")) + pad.hat[0] * DPAD_RIGHT_TOOL_DIR
+    return max(-1, min(1, t))
 
 
 # ------------------------------ hardware -----------------------------------
@@ -611,8 +684,16 @@ def calibrate():
 
 
 # ------------------------------- keyboard ----------------------------------
+VK = {"w": 0x57, "s": 0x53, "a": 0x41, "d": 0x44, "up": 0x26, "down": 0x28,
+      "[": 0xDB, "]": 0xDD, ",": 0xBC, ".": 0xBE, "space": 0x20}
+
+
+def held(name):
+    return bool(user32 and user32.GetAsyncKeyState(VK[name]) & 0x8000)
+
+
 def space_held():
-    return bool(user32 and user32.GetAsyncKeyState(0x20) & 0x8000)
+    return held("space")
 
 
 def command_keys():
@@ -628,7 +709,7 @@ def command_keys():
 
 def abort_requested():
     """Used inside long moves: gamepad e-stop button (held) or SPACE."""
-    if HAVE_PYGAME:
+    if PAD_ON:
         PAD.poll()
     return PAD.pressed(BTN_ESTOP) or space_held()
 
@@ -735,13 +816,15 @@ def set_orientation(jog, key):
 
 # --------------------------------- main ------------------------------------
 def pad_debug():
-    """Shows what the pad really sends, so axes / button numbers can be checked. No arm needed."""
+    """Shows raw and processed pad values, so axes / button numbers / dead zone can be checked. No arm needed."""
+    global PAD_ON
     if not HAVE_PYGAME:
-        raise SystemExit("pygame is not installed:  py -m pip install pygame")
+        raise SystemExit("pygame is not installed:  py -m pip install pygame-ce")
+    PAD_ON = True
     pygame.init()
     pygame.joystick.init()
-    print("Pad debug - move the sticks / press buttons. Ctrl+C to quit.")
-    print("Axis numbers are 0-based (use them for AXIS_*), button numbers are 1-based (use them for BTN_*).\n")
+    print("Pad debug - Ctrl+C to quit.  Axis numbers are 0-based (AXIS_*), button numbers 1-based (BTN_*).")
+    print("'out' values are what the arm sees: they must stay 0.00 while you only rest your thumbs on the sticks.\n")
     PAD.scan()
     last = 0.0
     try:
@@ -750,19 +833,20 @@ def pad_debug():
             now = time.time()
             if PAD.connected and now - last > 0.1:
                 last = now
-                ax = " ".join(f"a{i}={v:+.2f}" for i, v in enumerate(PAD.raw_axes) if abs(v) > 0.05) or "axes centred"
+                ax = " ".join(f"a{i}={v:+.2f}" for i, v in enumerate(PAD.raw_axes))
                 btn = " ".join(str(b) for b in sorted(PAD.cur)) or "none"
-                print(f"{ax} | hat {PAD.hat} | buttons: {btn}".ljust(110), end="\r", flush=True)
+                print(f"{ax} | out LY {PAD.ly:+.2f} RX {PAD.rx:+.2f} RY {PAD.ry:+.2f} | hat {PAD.hat} | btn {btn}".ljust(150),
+                      end="\r", flush=True)
             elif not PAD.connected and now - last > 1.0:
                 last = now
-                print("waiting for a gamepad (pair it in Windows Bluetooth settings first) ...".ljust(110), end="\r", flush=True)
-            time.sleep(0.01)
+                print("waiting for a gamepad (pair it in Windows Bluetooth settings first) ...".ljust(150), end="\r", flush=True)
+            time.sleep(0.02)
     except KeyboardInterrupt:
         print()
 
 
 def main():
-    global DRY, port, packet, jog_speed, tool_goal
+    global DRY, PAD_ON, port, packet, jog_speed, tool_goal
     if "--test" in sys.argv:
         self_test()
         return
@@ -771,9 +855,10 @@ def main():
         return
     if msvcrt is None:
         raise SystemExit("This program needs Windows. Use --test to check the math.")
-    if not HAVE_PYGAME:
-        raise SystemExit("pygame is not installed:  py -m pip install pygame")
     DRY = "--dry" in sys.argv
+    PAD_ON = HAVE_PYGAME and "--no-pad" not in sys.argv
+    if "--no-pad" not in sys.argv and not HAVE_PYGAME:
+        print("[NOTE] pygame is not installed -> keyboard only.  (py -m pip install pygame-ce)")
     if not DRY:
         if not HAVE_SDK:
             print("[WARN] dynamixel-sdk not installed -> dry run.")
@@ -796,11 +881,12 @@ def main():
         ctypes.windll.winmm.timeBeginPeriod(1)
     except Exception:
         pass
-    pygame.init()
-    pygame.joystick.init()
-    PAD.scan()
+    if PAD_ON:
+        pygame.init()
+        pygame.joystick.init()
+        PAD.scan()
     print(__doc__)
-    if not PAD.connected:
+    if PAD_ON and not PAD.connected:
         print("[PAD] no gamepad yet - pair it in Windows (Settings > Bluetooth & devices) and switch it on.")
 
     jog = Jogger([0, 0, 0, 0])
@@ -814,7 +900,7 @@ def main():
                   f"straight up when you calibrated, press C and redo it.")
     if any(excess(i, q) > 0 for i, q in zip(ARM_IDS, jog.q)):
         print("[NOTE] A joint starts outside its limit (arm folded?). It may move back in, but not further out.")
-    print(f"Press button {BTN_HOME} (or H) to go to the home pose.\n")
+    print(f"Press H (or gamepad button {BTN_HOME}) to go to the home pose.\n")
 
     last = time.perf_counter()
     last_status = last_load = last_warn = 0.0
@@ -826,12 +912,13 @@ def main():
             dt = min(now - last, 0.06)
             last = now
 
-            PAD.poll()
-            if PAD.connected != PAD.was_connected:               # link came up / went down
-                if PAD.connected:
-                    print("\n[PAD] ready")
-                elif torque_on:
-                    freeze(jog, "GAMEPAD DISCONNECTED - arm holding position")
+            if PAD_ON:
+                PAD.poll()
+                if PAD.connected != PAD.was_connected:           # link came up / went down
+                    if PAD.connected:
+                        print("\n[PAD] ready")
+                    elif torque_on:
+                        freeze(jog, "GAMEPAD DISCONNECTED - arm holding position")
 
             space = space_held()
             if PAD.rising(BTN_ESTOP) or (space and not prev_space):
@@ -848,6 +935,11 @@ def main():
                 elif k == "c":
                     calibrate()
                     resync(jog)
+                elif k == "z":
+                    if PAD_ON and PAD.connected:
+                        PAD.request_zero()
+                    else:
+                        print("\nNo gamepad connected.")
                 elif k in ORIENTATIONS:
                     if not DRY and not calibrated:
                         print("\nCalibrate first (press C).")
@@ -884,8 +976,8 @@ def main():
                     go_home(jog)
                     last = time.perf_counter()
 
-            # ---- sticks / D-pad -> motion ----
-            if not PAD.connected or PAD.pressed(BTN_ESTOP) or space:   # no motion while the stop button is held
+            # ---- keyboard + sticks / D-pad -> motion ----
+            if PAD.pressed(BTN_ESTOP) or space:                  # no motion while a stop button is held
                 vdes, tool_dir = [0.0] * 4, 0
             else:
                 vdes, tool_dir = desired_velocity(PAD), tool_direction(PAD)
@@ -921,7 +1013,7 @@ def main():
 
             if now - last_status > 0.2:
                 last_status = now
-                state = "PAD" if PAD.connected else "NO PAD"
+                state = ("PAD+KEYS" if PAD.connected else "KEYS (no pad)") if PAD_ON else "KEYS"
                 print(f"X {jog.p[0]:6.1f}  Y {jog.p[1]:6.1f}  Z {jog.p[2]:6.1f} | tilt "
                       f"{jog.p[3]:5.1f} | {jog_speed:.0f} mm/s | {'DRY' if DRY else 'LIVE'} | {state}   ",
                       end="\r", flush=True)
@@ -935,7 +1027,6 @@ def main():
 
 # ------------------------------- self test ---------------------------------
 def self_test():
-    global jog_speed
     random.seed(1)
     worst, ok = 0.0, 0
     for _ in range(5000):
@@ -950,7 +1041,39 @@ def self_test():
     q, why = solve(list(HOME_XYZ) + [HOME_TILT], None)
     print("Home pose q =", [round(v, 1) for v in q] if q else why)
 
-    # gamepad mapping (no pad needed: set the Pad fields directly)
+    # --- dead zone for sticks that never rest at 0 ---
+    ax = Axis()
+    ax.center = -0.18                                          # real resting value of this stick
+    for _ in range(200):                                       # resting + jitter of +-0.06 around the centre
+        assert ax.value(-0.18 + random.uniform(-0.06, 0.06)) == 0.0
+    ax = Axis()
+    ax.center = -0.18
+    for _ in range(200):                                       # a slight push (0.20 of travel) must not move the arm
+        assert ax.value(-0.18 + 0.20 * 1.18) == 0.0
+    out = 0.0
+    for _ in range(60):
+        out = ax.value(1.0)
+    assert out > 0.95, out                                     # full push reaches full speed
+    out = 0.0
+    for _ in range(60):
+        out = ax.value(-1.0)
+    assert out < -0.95, out
+    ax = Axis()                                                # hysteresis: engage at 0.25, keep moving down to 0.18
+    for _ in range(60):
+        ax.value(0.6)
+    for _ in range(60):
+        out = ax.value(0.21)
+    assert out > 0, out                                        # still moving at 0.21
+    for _ in range(60):
+        out = ax.value(0.10)
+    assert out == 0.0                                          # released
+    ax = Axis()
+    for _ in range(60):
+        out = ax.value(0.22)
+    assert out == 0.0                                          # 0.22 never starts a move
+    print("Dead-zone checks: OK")
+
+    # --- mapping (no pad needed: set the Pad fields directly) ---
     p = Pad()
     p.ry, p.rx, p.ly, p.hat = -1.0, 0.0, 0.0, (0, 0)           # right stick pushed UP
     v = desired_velocity(p)
@@ -969,10 +1092,9 @@ def self_test():
     assert tool_direction(p) == DPAD_RIGHT_TOOL_DIR and desired_velocity(p)[3] == DPAD_UP_TILT_DIR * TILT_RATE
     p.hat = (-1, -1)
     assert tool_direction(p) == -DPAD_RIGHT_TOOL_DIR and desired_velocity(p)[3] == -DPAD_UP_TILT_DIR * TILT_RATE
-    assert stick(0.05) == 0 and abs(stick(1.0) - 1.0) < 1e-9 and stick(-0.5) < 0
     p.hat = (0, 0)
-    p.cur, p.prev = {98}, set()
-    assert p.rising(BTN_ESTOP) and p.idle()
+    p.cur, p.prev = {BTN_ESTOP}, set()
+    assert p.rising(BTN_ESTOP)
     print("Gamepad mapping checks: OK")
 
 
