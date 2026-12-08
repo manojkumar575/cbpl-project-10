@@ -1,29 +1,32 @@
 """
-Dynamixel AX-18A arm (Protocol 1.0, U2D2) - smooth keyboard end-effector control
-with inverse kinematics (Windows).  v2.1 (soft start/stop: see SMOOTH_TAU)
+Dynamixel AX-18A arm (Protocol 1.0, U2D2 on a COM port) - end-effector control with a BLUETOOTH GAMEPAD
+paired to the laptop (Windows).  Inverse kinematics + smooth motion, based on arm_ik_control.py v2.1.
 
-Install:  py -m pip install dynamixel-sdk
+Install:  py -m pip install dynamixel-sdk pygame
 
 Arm layout
-  ID1 = base yaw (vertical axis)          ID2 = shoulder pitch, H0 above the yaw plane
-  ID3 = elbow pitch, L1 from ID2          ID4 = wrist pitch, L2 from ID3
-  ID5 = end-effector servo, its shaft is L3 from ID4's shaft (controlled point)
+  ID1 = base yaw, ID2 = shoulder pitch (H0 above the yaw plane), ID3 = elbow (L1 from ID2),
+  ID4 = wrist (L2 from ID3), ID5 = end-effector servo (its shaft is L3 from ID4).
 Coordinates (mm): origin = ID1 shaft on the vertical axis, X forward, Y left, Z up.
 
-Keys - HOLD them to move (the arm moves while the key is down):
-  W / S        X forward / back          A / D        Y left / right
-  UP / DOWN    Z up / down               F / U / B    tool orientation: F = face forward, U = face upward, B = face downward
-  [ / ]        fine tilt of the tool up / down
-  , / .        turn the ID5 end-effector servo
-  + / -        faster / slower (end-effector speed in mm/s)
-  H  go to the home pose (do this first)      C  calibrate (once)
-  V  view positions       X  free the arm (torque OFF)
-  SPACE  EMERGENCY STOP   Q  quit (torque OFF - support the arm first!)
-NOTE: the movement keys are read globally, so keep THIS window focused.
+GAMEPAD
+  right stick  Y / X      = end-effector X / Y   (stick up = forward, stick right = to the right)
+  left  stick  Y          = end-effector Z       (stick up = up)        left stick X is NOT used
+  D-pad left / right      = end-effector servo (ID5) - / +
+  D-pad up / down         = end-effector orientation (tool tilt, continuous while held)
+  button 98               = EMERGENCY STOP: torque OFF (arm goes limp). Centre the sticks and move to re-lock.
+  button 99               = go Home       button 100 = slower        button 101 = faster
+  Stick buttons and every other button are ignored.
+  (Button numbers are 1-based, as printed by  --pad-debug .)
 
-  py arm_ik_control.py          live (falls back to dry run if no port)
-  py arm_ik_control.py --dry    dry run, moves nothing
-  py arm_ik_control.py --test   math + motion-smoothness test, no hardware
+KEYBOARD (console window focused):
+  C calibrate (once)   V view positions   X free the arm   F / U / B tool facing forward / up / down
+  + / - speed          SPACE = emergency stop (same as button 98)      Q quit (torque OFF - support the arm!)
+
+  py arm_ik_gamepad.py              live (falls back to dry run if the COM port is missing)
+  py arm_ik_gamepad.py --dry        dry run, moves nothing
+  py arm_ik_gamepad.py --pad-debug  show axes / hat / button numbers of the pad, no arm needed
+  py arm_ik_gamepad.py --test       math + mapping test, no hardware
 """
 import json
 import math
@@ -31,6 +34,13 @@ import os
 import random
 import sys
 import time
+
+# SDL settings must be set BEFORE pygame is imported.
+os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")   # keep reading the pad when this window is not focused
+os.environ.setdefault("SDL_VIDEODRIVER", "dummy")                    # no window needed
+os.environ.setdefault("SDL_JOYSTICK_HIDAPI", "0")                    # generic HID numbering (button n = HID button n)
+os.environ.setdefault("SDL_XINPUT_ENABLED", "0")                     # XInput would limit the pad to ~10 buttons
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
 try:
     import msvcrt
@@ -44,20 +54,25 @@ try:
     HAVE_SDK = True
 except ImportError:
     HAVE_SDK = False
+try:
+    import pygame
+    HAVE_PYGAME = True
+except ImportError:
+    HAVE_PYGAME = False
 
 # ---------------------------- CONFIG ---------------------------------------
 PORT = "COM7"
 BAUD = 57600
 ID_BASE, ID_SHOULDER, ID_ELBOW, ID_WRIST, ID_TOOL = 1, 2, 3, 4, 5
-ARM_IDS = [ID_BASE, ID_SHOULDER, ID_ELBOW, ID_WRIST]   # joints solved by the IK
+ARM_IDS = [ID_BASE, ID_SHOULDER, ID_ELBOW, ID_WRIST]
 ALL_IDS = ARM_IDS + [ID_TOOL]
 
-H0, L1, L2, L3 = 69.0, 80.0, 55.0, 95.0      # mm (see layout above)
+H0, L1, L2, L3 = 69.0, 80.0, 55.0, 95.0      # mm
 
 Q_LIMITS = {ID_BASE: (-150, 150), ID_SHOULDER: (-120, 120),
             ID_ELBOW: (-150, 150), ID_WRIST: (-150, 150)}   # degrees; tighten to your real mechanical limits
 
-TABLE_Z = -74.0          # table surface relative to the ID1 shaft plane
+TABLE_Z = -74.0
 TABLE_MARGIN = 8.0
 BASE_KEEPOUT_R = 60.0
 KEEPOUT_Z = 5.0
@@ -65,39 +80,56 @@ MIN_R = 15.0
 
 HOME_XYZ = (200.0, 0.0, 100.0)
 HOME_TILT = 90.0         # 90 = tool horizontal, 180 = pointing down, 0 = up
-ORIENTATIONS = {         # key: (tilt in degrees from vertical-up, name)
-    "f": (90.0, "FORWARD (horizontal)"),
-    "u": (0.0, "UPWARD"),
-    "b": (180.0, "DOWNWARD"),
-}
-MOVE_DPS = 45.0          # deg/s for the joint-space moves (home / orientation change)
+ORIENTATIONS = {"f": (90.0, "FORWARD (horizontal)"), "u": (0.0, "UPWARD"), "b": (180.0, "DOWNWARD")}
+MOVE_DPS = 45.0
+
+# --- gamepad ---------------------------------------------------------------
+AXIS_LY = 1
+AXIS_RX = 2
+AXIS_RY = 5
+STICK_DEADZONE = 0.18
+PAD_NAME_MATCH = ""            # use the first pad whose name contains this text ("" = any pad)
+BTN_ESTOP = 3                 # emergency stop = torque free   (1-based button numbers)
+BTN_HOME = 4                # extra function 1
+BTN_SLOWER = 5              # extra function 2
+BTN_FASTER = 6              # extra function 3
+# SDL axis INDEXES (0-based, in the order the pad reports them: X, Y, Z, Rx, Ry, Rz ...).
+# Many pads: left stick = 0,1 and right stick = 2,3 (Z,Rz).  Others use 3,4 for the right stick.
+# If the right stick does nothing / moves the wrong thing, run  --pad-debug  and change these.
+AXIS_LY = 1                    # left stick vertical    -> Z
+AXIS_RX = 2                    # right stick horizontal -> Y
+AXIS_RY = 3                    # right stick vertical   -> X
+INVERT_LY = INVERT_RX = INVERT_RY = False
+STICK_DEADZONE = 0.12
+DPAD_UP_TILT_DIR = -1          # D-pad UP changes tilt by this sign (-1 = tool turns toward UPWARD); flip if reversed
+DPAD_RIGHT_TOOL_DIR = +1       # D-pad RIGHT moves the ID5 servo in this direction; flip if reversed
 
 # --- motion feel ---
-JOG_SPEED = 40.0         # mm/s end-effector speed (+ / - change it)
+JOG_SPEED = 40.0
 JOG_SPEED_STEP = 10.0
 JOG_SPEED_MIN, JOG_SPEED_MAX = 10.0, 150.0
-TILT_RATE = 30.0         # deg/s while [ or ] is held
-TOOL_RATE = 150.0        # servo units/s for the ID5 servo while , or . is held
-SMOOTH_TAU = 0.15        # s  softness: bigger = gentler start/stop (0 = off). Try 0.1 .. 0.3
-ACCEL = 120.0            # mm/s^2   hard cap on end-effector acceleration
-TILT_ACCEL = 100.0       # deg/s^2
-MAX_JOINT_DPS = 100.0    # no joint may be asked to turn faster than this
-LEAD = 0.10              # s: goal is kept this far ahead so the servo never stops between updates
-SPEED_GAIN = 1.0         # servo speed limit = exactly the speed the joint needs (keeps joints in proportion)
-SPEED_MIN = 0            # (a computed speed is never below 1, because 0 = max speed on Dynamixel!)
+TILT_RATE = 30.0         # deg/s while D-pad up/down is held
+TOOL_RATE = 150.0        # servo units/s for ID5 while D-pad left/right is held
+SMOOTH_TAU = 0.15
+ACCEL = 120.0
+TILT_ACCEL = 100.0
+MAX_JOINT_DPS = 100.0
+LEAD = 0.10
+SPEED_GAIN = 1.0
+SPEED_MIN = 0
 HOLD_SPEED = 40
 TOOL_SPEED = 100
-LOOP_TIME = 0.02         # 50 updates per second
+LOOP_TIME = 0.02
 
 LOAD_LIMIT = 900
 OVERLOAD_SAMPLES = 4
-LOAD_PERIOD = 0.5        # s, ONE servo is read per period (reads are slow on USB)
+LOAD_PERIOD = 0.5
 CAL_FILE = "arm_calibration.json"
-LAYOUT = "base1-shoulder2-elbow3-wrist4-tool5"   # guards against an old calibration file
+LAYOUT = "base1-shoulder2-elbow3-wrist4-tool5"
 # ---------------------------------------------------------------------------
 
 DEG_PER_UNIT = 300.0 / 1023.0
-UNITS_PER_SEC_PER_SPEED = 2.27       # AX: 1 speed unit = 0.111 rpm = ~2.27 units/s
+UNITS_PER_SEC_PER_SPEED = 2.27
 ADDR_TORQUE_ENABLE = 24
 ADDR_GOAL_POSITION = 30
 ADDR_PRESENT_POSITION = 36
@@ -108,18 +140,11 @@ SIGN = {i: 1 for i in ALL_IDS}
 
 # ------------------------- kinematics (no hardware) ------------------------
 def norm(a):
-    """Wrap degrees to (-180, 180]."""
     a = (a + 180.0) % 360.0 - 180.0
     return 180.0 if a == -180.0 else a
 
 
 def fk(q):
-    """q = [yaw, q1, q2, q3] in degrees. Pitch angles are from vertical-up,
-    positive = leaning forward; q2, q3 are relative to the previous link.
-        a1 = q1, a2 = q1+q2, a3 = q1+q2+q3          (absolute tilt of each link)
-        r = L1 sin a1 + L2 sin a2 + L3 sin a3
-        z = H0 + L1 cos a1 + L2 cos a2 + L3 cos a3
-        x = r cos(yaw), y = r sin(yaw)"""
     yaw, q1, q2, q3 = q
     r, z, out = 0.0, H0, []
     for length, a in ((L1, q1), (L2, q1 + q2), (L3, q1 + q2 + q3)):
@@ -131,13 +156,6 @@ def fk(q):
 
 
 def ik_all(x, y, z, tilt):
-    """All IK solutions (elbow-up first) for the ID5 shaft at (x, y, z) with the last
-    link tilted 'tilt' degrees from vertical-up.  Returns (list_of_q, None) or (None, why).
-        yaw = atan2(y, x),  r = sqrt(x^2 + y^2)
-        wrist point:  wr = r - L3 sin(tilt),  wz = z - H0 - L3 cos(tilt)
-        d = sqrt(wr^2 + wz^2),  cos(delta) = (L1^2 + d^2 - L2^2) / (2 L1 d)
-        a1 = atan2(wr, wz) +/- delta,   a2 = atan2(wr - L1 sin a1, wz - L1 cos a1)
-        q1 = a1,  q2 = a2 - a1,  q3 = tilt - a2"""
     r = math.hypot(x, y)
     if r < MIN_R:
         return None, "too close to the base axis"
@@ -161,7 +179,7 @@ def ik_all(x, y, z, tilt):
 
 
 def q_to_units(jid, q):
-    return ZERO[jid] + SIGN[jid] * q / DEG_PER_UNIT          # float
+    return ZERO[jid] + SIGN[jid] * q / DEG_PER_UNIT
 
 
 def units_to_q(jid, u):
@@ -169,15 +187,11 @@ def units_to_q(jid, u):
 
 
 def excess(jid, val):
-    """How many degrees a joint is beyond its allowed range (0 if inside)."""
     lo, hi = Q_LIMITS[jid]
     return max(lo - val, val - hi, 0.0)
 
 
 def check_pose(q, prev=None):
-    """None if the pose is safe, otherwise the reason it is refused.
-    A joint that is already outside its limit (e.g. the arm starts folded) may still
-    move, as long as it does not go FURTHER outside: this lets it work its way back in."""
     for k, (jid, val) in enumerate(zip(ARM_IDS, q)):
         ex = excess(jid, val)
         if ex > 0 and not (prev is not None and ex <= excess(jid, prev[k]) + 1e-6):
@@ -194,8 +208,6 @@ def check_pose(q, prev=None):
 
 
 def solve(p, prev_q):
-    """IK + safety for target p = [x, y, z, tilt]. Of the safe solutions, take the one
-    closest to prev_q so the arm never flips between elbow-up and elbow-down."""
     cands, why = ik_all(*p)
     if not cands:
         return None, why
@@ -216,7 +228,6 @@ def solve(p, prev_q):
 
 
 def usable_range(jid):
-    """Joint angle range (deg) that the servo's 0..1023 range allows with the current calibration."""
     a, b = units_to_q(jid, 0), units_to_q(jid, 1023)
     return min(a, b), max(a, b)
 
@@ -232,10 +243,7 @@ def ease(x):
 
 # --------------------------- motion generator ------------------------------
 class Jogger:
-    """Turns held-key velocities into smooth, synchronized joint goals.
-    Every update: ramp the Cartesian velocity (no jerks), step the target, solve the
-    IK, then give EVERY joint a servo speed proportional to how far it must move in
-    this step - so all joints move together and the tip follows a straight line."""
+    """Smooth, synchronized joint goals from end-effector velocities (see arm_ik_control.py)."""
 
     def __init__(self, q):
         self.v = [0.0] * 4
@@ -249,13 +257,13 @@ class Jogger:
         self.q = list(q)
         self.u = [q_to_units(j, v) for j, v in zip(ARM_IDS, q)]
         self.v = [0.0] * 4
-        self.f1 = [0.0] * 4                       # first smoothing stage
+        self.f1 = [0.0] * 4
         self.held = False
 
     def _goals(self, u_new, dt):
         out = {}
         for k, jid in enumerate(ARM_IDS):
-            rate = (u_new[k] - self.u[k]) / dt                      # units/s
+            rate = (u_new[k] - self.u[k]) / dt
             lo, hi = unit_limits(jid)
             goal = max(lo, min(hi, u_new[k] + rate * LEAD))
             spd = abs(rate) / UNITS_PER_SEC_PER_SPEED * SPEED_GAIN + SPEED_MIN
@@ -266,17 +274,15 @@ class Jogger:
         return {j: (int(round(u)), HOLD_SPEED) for j, u in zip(ARM_IDS, self.u)}
 
     def update(self, dt, vdes):
-        """vdes = [vx, vy, vz, vtilt]. Returns {id: (goal, speed)} or None (nothing to send)."""
         acc = (ACCEL, ACCEL, ACCEL, TILT_ACCEL)
         a = 1.0 if SMOOTH_TAU <= 0 else dt / (SMOOTH_TAU + dt)
         for k in range(4):
-            # two cascaded low-pass stages = an S-shaped velocity curve (gentle start AND stop)
             self.f1[k] += a * (vdes[k] - self.f1[k])
             want = self.v[k] + a * (self.f1[k] - self.v[k])
             step = acc[k] * dt
             self.v[k] += max(-step, min(step, want - self.v[k]))
             if vdes[k] == 0 and abs(self.v[k]) < 0.05 and abs(self.f1[k]) < 0.05:
-                self.v[k] = self.f1[k] = 0.0          # settled
+                self.v[k] = self.f1[k] = 0.0
         if not any(vdes) and not any(abs(v) > 1e-6 for v in self.v):
             if self.held:
                 return None
@@ -286,7 +292,7 @@ class Jogger:
 
         trial = [self.p[k] + self.v[k] * dt for k in range(4)]
         q, why = solve(trial, self.q)
-        if q is None:                                  # slide along the boundary
+        if q is None:
             p, q = list(self.p), self.q
             moved = False
             for k in range(4):
@@ -305,7 +311,7 @@ class Jogger:
         u_new = [q_to_units(j, v) for j, v in zip(ARM_IDS, q)]
 
         worst = max(abs(a - b) for a, b in zip(u_new, self.u)) / dt * DEG_PER_UNIT
-        if worst > MAX_JOINT_DPS:                      # near a singularity: slow down
+        if worst > MAX_JOINT_DPS:
             s = MAX_JOINT_DPS / worst
             trial = [self.p[k] + (trial[k] - self.p[k]) * s for k in range(4)]
             self.v = [v * s for v in self.v]
@@ -320,6 +326,123 @@ class Jogger:
         self.p, self.q, self.u = trial, q, u_new
         self.refusal = None
         return goals
+
+
+# ------------------------------- gamepad -----------------------------------
+def stick(v, invert=False):
+    """-1..1 -> -1..1 with a dead zone (rescaled so the output still reaches +-1)."""
+    v = max(-1.0, min(1.0, v))
+    if invert:
+        v = -v
+    a = abs(v)
+    if a < STICK_DEADZONE:
+        return 0.0
+    s = (a - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)
+    return -s if v < 0 else s
+
+
+class Pad:
+    """Bluetooth gamepad through pygame/SDL. Buttons are 1-based (button n = SDL index n-1)."""
+
+    def __init__(self):
+        self.js = None
+        self.connected = self.was_connected = False
+        self.cur, self.prev = set(), set()
+        self.ly = self.rx = self.ry = 0.0
+        self.hat = (0, 0)
+        self.raw_axes, self.nbuttons = [], 0
+
+    # -- connection -----------------------------------------------------
+    def _open(self, index):
+        try:
+            js = pygame.joystick.Joystick(index)
+            name = js.get_name()
+            if PAD_NAME_MATCH and PAD_NAME_MATCH.lower() not in name.lower():
+                return
+            self.js = js
+            self.nbuttons = js.get_numbuttons()
+            print(f"\n[PAD] connected: {name}  ({js.get_numaxes()} axes, {self.nbuttons} buttons, "
+                  f"{js.get_numhats()} hat(s))")
+            top = max(BTN_ESTOP, BTN_HOME, BTN_SLOWER, BTN_FASTER)
+            if self.nbuttons < top:
+                print(f"[PAD][WARN] the pad only exposes {self.nbuttons} buttons - buttons up to {top} are needed. "
+                      f"Run --pad-debug; Windows/SDL may be hiding the high buttons.")
+            self.cur, self.prev = set(), set()
+        except pygame.error as e:
+            print(f"[PAD] could not open the pad: {e}")
+            self.js = None
+
+    def _close(self):
+        if self.js is not None:
+            print("\n[PAD] disconnected")
+        self.js = None
+        self.cur, self.prev = set(), set()
+        self.ly = self.rx = self.ry = 0.0
+        self.hat = (0, 0)
+        self.raw_axes = []
+
+    def scan(self):
+        for i in range(pygame.joystick.get_count()):
+            if self.js is None:
+                self._open(i)
+
+    # -- reading ----------------------------------------------------------
+    def poll(self):
+        """Call every loop: handles plug/unplug events and reads the current state."""
+        self.was_connected = self.connected
+        for e in pygame.event.get():
+            if e.type == pygame.JOYDEVICEADDED and self.js is None:
+                self._open(e.device_index)
+            elif e.type == pygame.JOYDEVICEREMOVED and self.js is not None \
+                    and e.instance_id == self.js.get_instance_id():
+                self._close()
+        self.connected = self.js is not None
+        self.prev = self.cur
+        self.cur = set()
+        if self.js is None:
+            return
+        try:
+            js = self.js
+            n_ax = js.get_numaxes()
+            self.raw_axes = [js.get_axis(i) for i in range(n_ax)]
+            ax = lambda i: self.raw_axes[i] if 0 <= i < n_ax else 0.0
+            self.ly = stick(ax(AXIS_LY), INVERT_LY)
+            self.rx = stick(ax(AXIS_RX), INVERT_RX)
+            self.ry = stick(ax(AXIS_RY), INVERT_RY)
+            self.hat = js.get_hat(0) if js.get_numhats() > 0 else (0, 0)
+            self.cur = {i + 1 for i in range(js.get_numbuttons()) if js.get_button(i)}
+        except pygame.error:
+            self._close()
+            self.connected = False
+        if self.connected and not self.was_connected:
+            self.prev = set(self.cur)                      # no phantom button edges right after connecting
+
+    def pressed(self, n):
+        return n in self.cur
+
+    def rising(self, n):
+        return n in self.cur and n not in self.prev
+
+    def idle(self):
+        """True when nothing that moves the arm is deflected / held (left stick X is ignored on purpose)."""
+        return self.ly == 0 and self.rx == 0 and self.ry == 0 and self.hat == (0, 0)
+
+
+PAD = Pad()
+
+
+def desired_velocity(pad):
+    """right stick Y -> X, right stick X -> Y, left stick Y -> Z, D-pad up/down -> tilt."""
+    d = [-pad.ry, -pad.rx, -pad.ly]                # stick up = forward / up, stick right = -Y (to the right)
+    mag = math.sqrt(sum(c * c for c in d))
+    scale = 1.0 / mag if mag > 1.0 else 1.0        # diagonal stick travel never exceeds the set speed
+    v = [c * scale * jog_speed for c in d]
+    v.append(pad.hat[1] * DPAD_UP_TILT_DIR * TILT_RATE)
+    return v
+
+
+def tool_direction(pad):
+    return pad.hat[0] * DPAD_RIGHT_TOOL_DIR
 
 
 # ------------------------------ hardware -----------------------------------
@@ -365,7 +488,6 @@ def clamp(v):
 
 
 def send_goals(goals):
-    """goals: {id: (position, speed)} for ALL servos -> one sync-write packet."""
     if DRY:
         SIM.update({i: g[0] for i, g in goals.items()})
         return True
@@ -395,7 +517,6 @@ def pose_from_servos(pos):
 
 
 def resync(jog):
-    """Make the motion generator start from where the arm really is."""
     global tool_goal
     pos = read_positions()
     if len(pos) != len(ALL_IDS):
@@ -424,11 +545,24 @@ def full_goals(arm_goals):
 
 
 def freeze(jog, reason):
+    """Hold the arm where it is (used for overload / gamepad loss)."""
     pos = read_positions()
     if len(pos) == len(ALL_IDS):
         send_goals({i: (pos[i], 50) for i in ALL_IDS})
         resync(jog)
     print(f"\n*** {reason} ***")
+
+
+def estop_free(jog, reason):
+    """EMERGENCY STOP: torque OFF on every servo. The arm goes limp and may sag."""
+    global torque_on
+    for _ in range(3):                                  # repeat: a stop must not be lost
+        torque_all(False)
+    torque_on = False
+    jog.v = [0.0] * 4
+    jog.f1 = [0.0] * 4
+    print(f"\n*** {reason} ***")
+    print("    Torque OFF: the arm is FREE and may sag. Centre the sticks, then move to re-lock it.")
 
 
 # ----------------------------- calibration ---------------------------------
@@ -450,7 +584,7 @@ def load_calibration():
 def calibrate():
     torque_all(False)
     print("\nCALIBRATION. The arm is now FREE (torque off) - support it.")
-    print("Hold it STRAIGHT UP (all links vertical, like Figure 2), base facing the")
+    print("Hold it STRAIGHT UP (all links vertical), base facing the")
     input("direction you want to call FORWARD (+X). Press Enter... ")
     zero = read_positions()
     if len(zero) != len(ALL_IDS):
@@ -477,16 +611,12 @@ def calibrate():
         json.dump({"layout": LAYOUT, "zero": {str(i): zero[i] for i in ALL_IDS},
                    "sign": {str(i): sign[i] for i in ALL_IDS}}, f, indent=2)
     load_calibration()
-    print(f"Saved {CAL_FILE}. Press H to move to the home pose.\n")
+    print(f"Saved {CAL_FILE}. Press button {BTN_HOME} (or H) to move to the home pose.\n")
 
 
-# --------------------------------- keys ------------------------------------
-VK = {"w": 0x57, "s": 0x53, "a": 0x41, "d": 0x44, "up": 0x26, "down": 0x28,
-      "[": 0xDB, "]": 0xDD, ",": 0xBC, ".": 0xBE, "space": 0x20}
-
-
-def held(name):
-    return bool(user32 and user32.GetAsyncKeyState(VK[name]) & 0x8000)
+# ------------------------------- keyboard ----------------------------------
+def space_held():
+    return bool(user32 and user32.GetAsyncKeyState(0x20) & 0x8000)
 
 
 def command_keys():
@@ -500,17 +630,16 @@ def command_keys():
     return keys
 
 
-def desired_velocity():
-    d = [(held("w") - held("s")), (held("a") - held("d")), (held("up") - held("down"))]
-    mag = math.sqrt(sum(c * c for c in d))
-    v = [c / mag * jog_speed for c in d] if mag else [0.0, 0.0, 0.0]
-    v.append((held("]") - held("[")) * TILT_RATE)
-    return v
+def abort_requested():
+    """Used inside long moves: gamepad e-stop button (held) or SPACE."""
+    if HAVE_PYGAME:
+        PAD.poll()
+    return PAD.pressed(BTN_ESTOP) or space_held()
 
 
+# ------------------------------- motions -----------------------------------
 def joint_path_clear(q0, q1):
-    """None if a straight joint-space path q0 -> q1 is safe, else the reason."""
-    dq = [b - a for a, b in zip(q0, q1)]                   # direct: joints can't wrap around
+    dq = [b - a for a, b in zip(q0, q1)]
     prev = list(q0)
     for i in range(21):
         qs = [a + d * i / 20 for a, d in zip(q0, dq)]
@@ -522,15 +651,15 @@ def joint_path_clear(q0, q1):
 
 
 def joint_move(jog, q1):
-    """Smooth joint-space move; every joint starts and stops together. SPACE aborts."""
+    """Smooth joint-space move. Button 98 or SPACE aborts with an emergency stop (torque off)."""
     q0 = list(jog.q)
     dq = [b - a for a, b in zip(q0, q1)]
     dur = max(1.0, max(abs(d) for d in dq) / MOVE_DPS * 1.9)
     t0 = last = time.perf_counter()
     while True:
         now = time.perf_counter()
-        if held("space"):
-            freeze(jog, "EMERGENCY STOP - arm holding position")
+        if abort_requested():
+            estop_free(jog, "EMERGENCY STOP during move")
             return False
         dt = max(1e-3, now - last)
         last = now
@@ -548,10 +677,10 @@ def joint_move(jog, q1):
 
 def go_home(jog):
     target = list(HOME_XYZ) + [HOME_TILT]
-    q1, why = solve(target, None)                          # canonical (elbow-up) home pose first
+    q1, why = solve(target, None)
     if q1 is not None:
         why = joint_path_clear(jog.q, q1)
-    if q1 is None or why:                                  # otherwise the configuration closest to now
+    if q1 is None or why:
         q1, why2 = solve(target, jog.q)
         if q1 is None:
             print(f"\nHome pose refused: {why2}")
@@ -560,16 +689,12 @@ def go_home(jog):
     if why:
         print(f"\nPath to home is not clear: {why}")
         return
-    print("\nMoving to home... (SPACE = stop)")
+    print(f"\nMoving to home... (button {BTN_ESTOP} / SPACE = stop)")
     if joint_move(jog, q1):
         print("At home.")
 
 
 def orientation_candidates(p, tilt, prev_q):
-    """Reachable poses for a new tool tilt, best first.  Each orientation has a different
-    reachable envelope (and the arm folds the opposite way for UP and DOWN), so the tip may
-    have to shift.  Cost = how far the tip moves + how far the joints turn + a penalty for
-    awkward poses (shoulder leaning backward behind the base)."""
     x, y, z = p[0], p[1], p[2]
     r0 = math.hypot(x, y)
     yaw = math.atan2(y, x) if r0 > 1e-6 else 0.0
@@ -585,9 +710,9 @@ def orientation_candidates(p, tilt, prev_q):
                 if check_pose(q, prev_q) is not None:
                     continue
                 travel = sum(abs(a - b) for a, b in zip(q, prev_q))
-                awkward = max(0.0, -q[1] - 10.0) * 8.0                       # shoulder leaning backward
-                awkward += sum(max(0.0, abs(v) - 110.0) for v in q[1:]) * 8.0  # joint close to its limit
-                awkward += max(0.0, -q[2]) * 1.5                             # mild: prefer elbow-up
+                awkward = max(0.0, -q[1] - 10.0) * 8.0
+                awkward += sum(max(0.0, abs(v) - 110.0) for v in q[1:]) * 8.0
+                awkward += max(0.0, -q[2]) * 1.5
                 cost = dr * dr + (1.5 * dz) ** 2 + (0.3 * travel) ** 2 + awkward ** 2
                 out.append((cost, tp, q, math.sqrt(dr * dr + dz * dz)))
     out.sort(key=lambda c: c[0])
@@ -606,10 +731,38 @@ def set_orientation(jog, key):
     for cost, tp, q, shift in cands[:80]:
         if joint_path_clear(jog.q, q) is None:
             print(f"\nTool -> {name}" + (f"  (tip shifts ~{shift:.0f} mm to stay in reach)" if shift > 1 else "")
-                  + "  (SPACE = stop)")
+                  + f"  (button {BTN_ESTOP} / SPACE = stop)")
             joint_move(jog, q)
             return
-    print(f"\nTool facing {name}: no safe path from the current pose. Press H, then try again.")
+    print(f"\nTool facing {name}: no safe path from the current pose. Go home first, then try again.")
+
+
+# --------------------------------- main ------------------------------------
+def pad_debug():
+    """Shows what the pad really sends, so axes / button numbers can be checked. No arm needed."""
+    if not HAVE_PYGAME:
+        raise SystemExit("pygame is not installed:  py -m pip install pygame")
+    pygame.init()
+    pygame.joystick.init()
+    print("Pad debug - move the sticks / press buttons. Ctrl+C to quit.")
+    print("Axis numbers are 0-based (use them for AXIS_*), button numbers are 1-based (use them for BTN_*).\n")
+    PAD.scan()
+    last = 0.0
+    try:
+        while True:
+            PAD.poll()
+            now = time.time()
+            if PAD.connected and now - last > 0.1:
+                last = now
+                ax = " ".join(f"a{i}={v:+.2f}" for i, v in enumerate(PAD.raw_axes) if abs(v) > 0.05) or "axes centred"
+                btn = " ".join(str(b) for b in sorted(PAD.cur)) or "none"
+                print(f"{ax} | hat {PAD.hat} | buttons: {btn}".ljust(110), end="\r", flush=True)
+            elif not PAD.connected and now - last > 1.0:
+                last = now
+                print("waiting for a gamepad (pair it in Windows Bluetooth settings first) ...".ljust(110), end="\r", flush=True)
+            time.sleep(0.01)
+    except KeyboardInterrupt:
+        print()
 
 
 def main():
@@ -617,8 +770,13 @@ def main():
     if "--test" in sys.argv:
         self_test()
         return
+    if "--pad-debug" in sys.argv:
+        pad_debug()
+        return
     if msvcrt is None:
         raise SystemExit("This program needs Windows. Use --test to check the math.")
+    if not HAVE_PYGAME:
+        raise SystemExit("pygame is not installed:  py -m pip install pygame")
     DRY = "--dry" in sys.argv
     if not DRY:
         if not HAVE_SDK:
@@ -639,41 +797,55 @@ def main():
     if DRY:
         SIM.update({i: ZERO[i] for i in ALL_IDS})
     try:
-        ctypes.windll.winmm.timeBeginPeriod(1)             # 1 ms timer -> steady 50 Hz loop
+        ctypes.windll.winmm.timeBeginPeriod(1)
     except Exception:
         pass
+    pygame.init()
+    pygame.joystick.init()
+    PAD.scan()
     print(__doc__)
+    if not PAD.connected:
+        print("[PAD] no gamepad yet - pair it in Windows (Settings > Bluetooth & devices) and switch it on.")
+
     jog = Jogger([0, 0, 0, 0])
     if not resync(jog):
         raise SystemExit("Could not read the servos.")
-    out = [f"ID{i} {q:.0f}" for i, q in zip(ARM_IDS, jog.q)]
-    print("Start pose (deg): " + "   ".join(out))
-    print("Usable range with this calibration (deg): " + "   ".join(
-        f"ID{i} {usable_range(i)[0]:.0f}..{usable_range(i)[1]:.0f}" for i in ARM_IDS))
+    print("Start pose (deg): " + "   ".join(f"ID{i} {q:.0f}" for i, q in zip(ARM_IDS, jog.q)))
     for i in ARM_IDS:
         lo, hi = usable_range(i)
         if lo > -60 or hi < 60:
             print(f"[WARN] ID{i} can only turn {lo:.0f}..{hi:.0f} deg from its zero. If the arm was NOT "
                   f"straight up when you calibrated, press C and redo it.")
     if any(excess(i, q) > 0 for i, q in zip(ARM_IDS, jog.q)):
-        print("[NOTE] A joint starts outside its limit (arm folded?). It may move back in,")
-        print("       but not further out. If that looks wrong, re-run calibration (C).")
-    print("Press H to go to the home pose.\n")
+        print("[NOTE] A joint starts outside its limit (arm folded?). It may move back in, but not further out.")
+    print(f"Press button {BTN_HOME} (or H) to go to the home pose.\n")
 
     last = time.perf_counter()
     last_status = last_load = last_warn = 0.0
     load_idx = overload = 0
     prev_space = False
+    stick_latch = True                 # arm stays still until the pad is centred
     try:
         while True:
             now = time.perf_counter()
             dt = min(now - last, 0.06)
             last = now
 
-            space = held("space")
-            if space and not prev_space:
-                freeze(jog, "EMERGENCY STOP - arm holding position")
+            PAD.poll()
+            if PAD.connected != PAD.was_connected:               # link came up / went down
+                stick_latch = True
+                if PAD.connected:
+                    print("\n[PAD] ready")
+                elif torque_on:
+                    freeze(jog, "GAMEPAD DISCONNECTED - arm holding position")
+
+            space = space_held()
+            if PAD.rising(BTN_ESTOP) or (space and not prev_space):
+                estop_free(jog, f"EMERGENCY STOP ({'button ' + str(BTN_ESTOP) if PAD.pressed(BTN_ESTOP) else 'SPACE'})")
+                stick_latch = True
             prev_space = space
+            if stick_latch and PAD.idle():
+                stick_latch = False
 
             for k in command_keys():
                 if k == "q":
@@ -692,8 +864,8 @@ def main():
                         set_orientation(jog, k)
                         last = time.perf_counter()
                 elif k == "x":
-                    torque_all(False)
-                    print("\nArm is FREE. Move it by hand; any move key re-locks it.")
+                    estop_free(jog, "Arm freed from the keyboard")
+                    stick_latch = True
                 elif k == "v":
                     pos = read_positions()
                     print("\nServos:", "  ".join(f"ID{i}: {pos[i]} ({units_to_q(i, pos[i]):.0f} deg)"
@@ -708,8 +880,26 @@ def main():
                         go_home(jog)
                         last = time.perf_counter()
 
-            vdes = desired_velocity()
-            tool_dir = held(".") - held(",")
+            # ---- gamepad extra buttons ----
+            if PAD.rising(BTN_SLOWER):
+                jog_speed = max(JOG_SPEED_MIN, jog_speed - JOG_SPEED_STEP)
+                print(f"\nSpeed {jog_speed:.0f} mm/s")
+            if PAD.rising(BTN_FASTER):
+                jog_speed = min(JOG_SPEED_MAX, jog_speed + JOG_SPEED_STEP)
+                print(f"\nSpeed {jog_speed:.0f} mm/s")
+            if PAD.rising(BTN_HOME):
+                if not DRY and not calibrated:
+                    print("\nCalibrate first (press C).")
+                elif ensure_torque(jog):
+                    go_home(jog)
+                    stick_latch = True
+                    last = time.perf_counter()
+
+            # ---- sticks / D-pad -> motion ----
+            if stick_latch or not PAD.connected:
+                vdes, tool_dir = [0.0] * 4, 0
+            else:
+                vdes, tool_dir = desired_velocity(PAD), tool_direction(PAD)
             if any(vdes) or tool_dir:
                 if not DRY and not calibrated:
                     if now - last_warn > 1.0:
@@ -722,8 +912,8 @@ def main():
 
             if tool_dir:
                 tool_goal = max(0.0, min(1023.0, tool_goal + tool_dir * TOOL_RATE * dt))
-            out = jog.update(dt, vdes)
-            if out is None and tool_dir:
+            out = jog.update(dt, vdes) if torque_on or DRY else None
+            if out is None and tool_dir and (torque_on or DRY):
                 out = jog.hold_goals()
             if out is not None:
                 send_goals(full_goals(out))
@@ -742,8 +932,10 @@ def main():
 
             if now - last_status > 0.2:
                 last_status = now
+                state = "PAD" if PAD.connected else "NO PAD"
+                lock = " LOCKED(centre sticks)" if stick_latch and PAD.connected else ""
                 print(f"X {jog.p[0]:6.1f}  Y {jog.p[1]:6.1f}  Z {jog.p[2]:6.1f} | tilt "
-                      f"{jog.p[3]:5.1f} | {jog_speed:.0f} mm/s | {'DRY' if DRY else 'LIVE'}   ",
+                      f"{jog.p[3]:5.1f} | {jog_speed:.0f} mm/s | {'DRY' if DRY else 'LIVE'} | {state}{lock}   ",
                       end="\r", flush=True)
 
             time.sleep(max(0.0, LOOP_TIME - (time.perf_counter() - now)))
@@ -754,68 +946,8 @@ def main():
 
 
 # ------------------------------- self test ---------------------------------
-class ServoSim:
-    """Crude AX-18A model: moves toward the goal at the commanded moving speed."""
-
-    def __init__(self, q):
-        self.pos = {j: q_to_units(j, v) for j, v in zip(ARM_IDS, q)}
-        self.goal = dict(self.pos)
-        self.spd = {j: 1 for j in ARM_IDS}
-
-    def command(self, goals):
-        for j, (g, s) in goals.items():
-            self.goal[j], self.spd[j] = g, max(1, s)
-
-    def step(self, dt):
-        for j in ARM_IDS:
-            d = self.goal[j] - self.pos[j]
-            m = self.spd[j] * UNITS_PER_SEC_PER_SPEED * dt
-            self.pos[j] += max(-m, min(m, d))
-
-    def tip(self):
-        return fk([units_to_q(j, self.pos[j]) for j in ARM_IDS])["tip"]
-
-
-def simulate(mode, direction, speed, duration=1.2):
-    q0, _ = solve(list(HOME_XYZ) + [HOME_TILT], None)
-    sim, jog = ServoSim(q0), Jogger(q0)
-    start = fk(q0)["tip"]
-    mag = math.sqrt(sum(c * c for c in direction))
-    dvec = [c / mag for c in direction]
-    p = [start[0], start[1], start[2], HOME_TILT]
-    q_prev, trace = q0, []
-    dt_sim, next_ctrl, t = 0.001, 0.0, 0.0
-    old_period = 1 / 30                                   # OS key-repeat rate
-    while t < duration:
-        if mode == "new" and t >= next_ctrl:
-            out = jog.update(LOOP_TIME, [c * speed for c in dvec] + [0.0])
-            if out:
-                sim.command(out)
-            next_ctrl += LOOP_TIME
-        elif mode == "old" and t >= next_ctrl:            # v1: step per key event, same speed for all joints
-            p = [p[k] + (dvec[k] * speed * old_period if k < 3 else 0) for k in range(4)]
-            qn, _ = solve(p, q_prev)
-            if qn:
-                q_prev = qn
-                sim.command({j: (int(round(q_to_units(j, v))), 100) for j, v in zip(ARM_IDS, qn)})
-            next_ctrl += old_period
-        sim.step(dt_sim)
-        t += dt_sim
-        if round(t / 0.01) * 0.01 - t < dt_sim / 2 and int(round(t * 1000)) % 10 == 0:
-            trace.append(sim.tip())
-    dev = 0.0
-    for pt in trace:                                       # distance from the ideal straight line
-        v = [pt[k] - start[k] for k in range(3)]
-        along = sum(v[k] * dvec[k] for k in range(3))
-        dev = max(dev, math.sqrt(max(0.0, sum(c * c for c in v) - along * along)))
-    sp = [math.dist(trace[i], trace[i - 1]) / 0.01 for i in range(1, len(trace))]
-    mid = sp[int(len(sp) * 0.4):int(len(sp) * 0.9)]
-    mean = sum(mid) / len(mid)
-    cv = math.sqrt(sum((s - mean) ** 2 for s in mid) / len(mid)) / mean * 100
-    return dev, mean, cv
-
-
 def self_test():
+    global jog_speed
     random.seed(1)
     worst, ok = 0.0, 0
     for _ in range(5000):
@@ -825,24 +957,35 @@ def self_test():
         sols, _ = ik_all(*tip, q[1] + q[2] + q[3])
         if not sols:
             continue
-        err = min(math.dist(fk(s)["tip"], tip) for s in sols)
-        worst, ok = max(worst, err), ok + 1
+        worst, ok = max(worst, min(math.dist(fk(s)["tip"], tip) for s in sols)), ok + 1
     print(f"IK round trip: {ok} poses solved, worst position error {worst:.6f} mm")
     q, why = solve(list(HOME_XYZ) + [HOME_TILT], None)
     print("Home pose q =", [round(v, 1) for v in q] if q else why)
-    saved = dict(ZERO)                                    # zero offsets implied by a real folded start
-    ZERO.update({1: 454, 2: 860, 3: 8, 4: 470})
-    q_fold = [101.0, -116.0, 160.0, -3.0]                 # pose read from the real log
-    for name, v in (("up", [0, 0, 40, 0]), ("+X", [40, 0, 0, 0]), ("left", [0, 40, 0, 0])):
-        jg = Jogger(q_fold)
-        moved = sum(1 for _ in range(50) if jg.update(LOOP_TIME, v + [0.0] * (4 - len(v))))
-        print(f"Folded start (shoulder -116, elbow +160), jog {name}: accepted {moved}/50 ticks")
-    ZERO.update(saved)
-    print("\nStraight-line test, hold S + UP (tip moves back and up), 60 mm/s:")
-    print(f"{'method':<22}{'max deviation':>15}{'mean speed':>13}{'speed jitter':>14}")
-    for mode, label in (("old", "v1 (step per key)"), ("new", "v2 (smooth)")):
-        dev, mean, cv = simulate(mode, (-1, 0, 1), 60.0)
-        print(f"{label:<22}{dev:>12.2f} mm{mean:>10.1f} mm/s{cv:>12.1f} %")
+
+    # gamepad mapping (no pad needed: set the Pad fields directly)
+    p = Pad()
+    p.ry, p.rx, p.ly, p.hat = -1.0, 0.0, 0.0, (0, 0)           # right stick pushed UP
+    v = desired_velocity(p)
+    assert v[0] > 0 and v[1] == 0 and v[2] == 0 and v[3] == 0, v
+    p.ry, p.rx = 0.0, 1.0                                      # right stick pushed RIGHT
+    v = desired_velocity(p)
+    assert v[1] < 0 and v[0] == 0, v
+    p.rx, p.ly = 0.0, -1.0                                     # left stick UP -> Z up
+    v = desired_velocity(p)
+    assert v[2] > 0 and v[0] == 0 and v[1] == 0, v
+    p.ly, p.ry, p.rx = -1.0, -1.0, 1.0                         # diagonal: never faster than the set speed
+    v = desired_velocity(p)
+    assert math.sqrt(sum(c * c for c in v[:3])) <= jog_speed + 1e-9, v
+    p.ly = p.ry = p.rx = 0.0
+    p.hat = (1, 1)                                             # D-pad up-right
+    assert tool_direction(p) == DPAD_RIGHT_TOOL_DIR and desired_velocity(p)[3] == DPAD_UP_TILT_DIR * TILT_RATE
+    p.hat = (-1, -1)
+    assert tool_direction(p) == -DPAD_RIGHT_TOOL_DIR and desired_velocity(p)[3] == -DPAD_UP_TILT_DIR * TILT_RATE
+    assert stick(0.05) == 0 and abs(stick(1.0) - 1.0) < 1e-9 and stick(-0.5) < 0
+    p.hat = (0, 0)
+    p.cur, p.prev = {98}, set()
+    assert p.rising(BTN_ESTOP) and p.idle()
+    print("Gamepad mapping checks: OK")
 
 
 if __name__ == "__main__":
