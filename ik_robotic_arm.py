@@ -14,7 +14,7 @@ GAMEPAD
   left  stick  Y          = end-effector Z       (stick up = up)        left stick X is NOT used
   D-pad left / right      = end-effector servo (ID5) - / +
   D-pad up / down         = end-effector orientation (tool tilt, continuous while held)
-  button 98               = EMERGENCY STOP: torque OFF (arm goes limp). Centre the sticks and move to re-lock.
+  button 98               = EMERGENCY STOP: torque OFF (arm goes limp). Moving a stick / the D-pad re-locks it.
   button 99               = go Home       button 100 = slower        button 101 = faster
   Stick buttons and every other button are ignored.
   (Button numbers are 1-based, as printed by  --pad-debug .)
@@ -84,15 +84,11 @@ ORIENTATIONS = {"f": (90.0, "FORWARD (horizontal)"), "u": (0.0, "UPWARD"), "b": 
 MOVE_DPS = 45.0
 
 # --- gamepad ---------------------------------------------------------------
-AXIS_LY = 1
-AXIS_RX = 2
-AXIS_RY = 5
-STICK_DEADZONE = 0.18
 PAD_NAME_MATCH = ""            # use the first pad whose name contains this text ("" = any pad)
 BTN_ESTOP = 3                 # emergency stop = torque free   (1-based button numbers)
-BTN_HOME = 4                # extra function 1
-BTN_SLOWER = 5              # extra function 2
-BTN_FASTER = 6              # extra function 3
+BTN_HOME = 4                  # extra function 1
+BTN_SLOWER = 5               # extra function 2
+BTN_FASTER = 6               # extra function 3
 # SDL axis INDEXES (0-based, in the order the pad reports them: X, Y, Z, Rx, Ry, Rz ...).
 # Many pads: left stick = 0,1 and right stick = 2,3 (Z,Rz).  Others use 3,4 for the right stick.
 # If the right stick does nothing / moves the wrong thing, run  --pad-debug  and change these.
@@ -562,7 +558,7 @@ def estop_free(jog, reason):
     jog.v = [0.0] * 4
     jog.f1 = [0.0] * 4
     print(f"\n*** {reason} ***")
-    print("    Torque OFF: the arm is FREE and may sag. Centre the sticks, then move to re-lock it.")
+    print("    Torque OFF: the arm is FREE and may sag. Move a stick or the D-pad to re-lock it.")
 
 
 # ----------------------------- calibration ---------------------------------
@@ -824,7 +820,6 @@ def main():
     last_status = last_load = last_warn = 0.0
     load_idx = overload = 0
     prev_space = False
-    stick_latch = True                 # arm stays still until the pad is centred
     try:
         while True:
             now = time.perf_counter()
@@ -833,7 +828,6 @@ def main():
 
             PAD.poll()
             if PAD.connected != PAD.was_connected:               # link came up / went down
-                stick_latch = True
                 if PAD.connected:
                     print("\n[PAD] ready")
                 elif torque_on:
@@ -842,10 +836,7 @@ def main():
             space = space_held()
             if PAD.rising(BTN_ESTOP) or (space and not prev_space):
                 estop_free(jog, f"EMERGENCY STOP ({'button ' + str(BTN_ESTOP) if PAD.pressed(BTN_ESTOP) else 'SPACE'})")
-                stick_latch = True
             prev_space = space
-            if stick_latch and PAD.idle():
-                stick_latch = False
 
             for k in command_keys():
                 if k == "q":
@@ -865,7 +856,6 @@ def main():
                         last = time.perf_counter()
                 elif k == "x":
                     estop_free(jog, "Arm freed from the keyboard")
-                    stick_latch = True
                 elif k == "v":
                     pos = read_positions()
                     print("\nServos:", "  ".join(f"ID{i}: {pos[i]} ({units_to_q(i, pos[i]):.0f} deg)"
@@ -892,11 +882,10 @@ def main():
                     print("\nCalibrate first (press C).")
                 elif ensure_torque(jog):
                     go_home(jog)
-                    stick_latch = True
                     last = time.perf_counter()
 
             # ---- sticks / D-pad -> motion ----
-            if stick_latch or not PAD.connected:
+            if not PAD.connected or PAD.pressed(BTN_ESTOP) or space:   # no motion while the stop button is held
                 vdes, tool_dir = [0.0] * 4, 0
             else:
                 vdes, tool_dir = desired_velocity(PAD), tool_direction(PAD)
@@ -933,9 +922,8 @@ def main():
             if now - last_status > 0.2:
                 last_status = now
                 state = "PAD" if PAD.connected else "NO PAD"
-                lock = " LOCKED(centre sticks)" if stick_latch and PAD.connected else ""
                 print(f"X {jog.p[0]:6.1f}  Y {jog.p[1]:6.1f}  Z {jog.p[2]:6.1f} | tilt "
-                      f"{jog.p[3]:5.1f} | {jog_speed:.0f} mm/s | {'DRY' if DRY else 'LIVE'} | {state}{lock}   ",
+                      f"{jog.p[3]:5.1f} | {jog_speed:.0f} mm/s | {'DRY' if DRY else 'LIVE'} | {state}   ",
                       end="\r", flush=True)
 
             time.sleep(max(0.0, LOOP_TIME - (time.perf_counter() - now)))
